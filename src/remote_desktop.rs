@@ -115,11 +115,17 @@ trait CosmicCompEi {
 pub struct RemoteDesktop {
     wayland_helper: WaylandHelper,
     tx: Sender<subscription::Event>,
+    /// Stops concurrent first Notify* calls from each opening an ei connection.
+    notify_lock: tokio::sync::Mutex<()>,
 }
 
 impl RemoteDesktop {
     pub fn new(wayland_helper: WaylandHelper, tx: Sender<subscription::Event>) -> Self {
-        Self { wayland_helper, tx }
+        Self {
+            wayland_helper,
+            tx,
+            notify_lock: tokio::sync::Mutex::new(()),
+        }
     }
 
     async fn ei_sender(
@@ -161,6 +167,56 @@ impl RemoteDesktop {
         }
     }
 
+    /// Injects NotifyKeyboard* calls one at a time, in the order they arrive.
+    ///
+    /// zbus runs every method call in its own task, so handling the keys in the interface
+    /// methods could reorder them, for example V before Ctrl.
+    pub async fn process_keyboard(connection: zbus::Connection, mut stream: zbus::MessageStream) {
+        use futures::StreamExt;
+
+        while let Some(message) = stream.next().await {
+            let Ok(message) = message else { continue };
+            let header = message.header();
+            if message.message_type() != zbus::message::Type::MethodCall
+                || header.interface().map(|name| name.as_str())
+                    != Some("org.freedesktop.impl.portal.RemoteDesktop")
+            {
+                continue;
+            }
+            let keysym = match header.member().map(|name| name.as_str()) {
+                Some("NotifyKeyboardKeycode") => false,
+                Some("NotifyKeyboardKeysym") => true,
+                _ => continue,
+            };
+            let Some(path) = header.path() else { continue };
+            let body = message.body();
+            let Ok((session_handle, _options, key, state)) = body.deserialize::<(
+                zbus::ObjectPath<'_>,
+                HashMap<String, zbus::OwnedVariant>,
+                i32,
+                u32,
+            )>() else {
+                continue;
+            };
+            let command = if keysym {
+                Command::KeyboardKeysym { keysym: key, state }
+            } else {
+                Command::KeyboardKeycode {
+                    keycode: key,
+                    state,
+                }
+            };
+            let Ok(interface) = connection.object_server().interface::<_, Self>(path).await else {
+                continue;
+            };
+            interface
+                .get()
+                .await
+                .notify(&connection, &session_handle, command)
+                .await;
+        }
+    }
+
     /// The global logical offset of a stream (the captured output's position).
     /// Defaults to (0, 0) if the stream is unknown.
     async fn stream_offset(
@@ -193,6 +249,7 @@ impl RemoteDesktop {
         session_handle: &zbus::ObjectPath<'_>,
         command: Command,
     ) {
+        let _guard = self.notify_lock.lock().await;
         if let Some(sender) = self.ei_sender(connection, session_handle).await {
             sender.send(command);
         }
@@ -540,12 +597,7 @@ impl RemoteDesktop {
         keycode: i32,
         state: u32,
     ) {
-        self.notify(
-            connection,
-            &session_handle,
-            Command::KeyboardKeycode { keycode, state },
-        )
-        .await;
+        // Injected by `process_keyboard`, which keeps the keys in order.
     }
 
     async fn notify_keyboard_keysym(
@@ -556,12 +608,7 @@ impl RemoteDesktop {
         keysym: i32,
         state: u32,
     ) {
-        self.notify(
-            connection,
-            &session_handle,
-            Command::KeyboardKeysym { keysym, state },
-        )
-        .await;
+        // Injected by `process_keyboard`, which keeps the keys in order.
     }
 
     #[allow(clippy::too_many_arguments)] // signature fixed by the portal protocol

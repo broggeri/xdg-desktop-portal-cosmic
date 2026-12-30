@@ -116,6 +116,12 @@ pub(crate) async fn process_changes(
                 output.clone(),
             ));
 
+            // Create the message stream before requesting name, so no key is missed
+            tokio::spawn(RemoteDesktop::process_keyboard(
+                connection.clone(),
+                zbus::MessageStream::from(&connection),
+            ));
+
             connection.request_name(DBUS_NAME).await?;
 
             _ = output.send(Event::Init(tx)).await;
