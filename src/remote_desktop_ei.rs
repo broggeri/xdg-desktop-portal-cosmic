@@ -42,6 +42,7 @@ impl EiSender {
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_io()
+                    .enable_time()
                     .build()
                 {
                     Ok(runtime) => runtime,
@@ -118,6 +119,9 @@ struct State {
     abs_regions: Vec<(i32, i32, f64)>,
 }
 
+/// How long commands wait for the compositor to resume the requested devices.
+const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 async fn run(
     connection: reis::event::Connection,
     mut events: reis::tokio::EiConvertEventStream,
@@ -130,8 +134,18 @@ async fn run(
         devices: HashMap::new(),
         abs_regions: Vec::new(),
     };
+    // The devices only appear a few round trips after the handshake. Leave commands
+    // in the channel until then, or the first ones would be dropped.
+    let mut ready = false;
+    let deadline = tokio::time::sleep(READY_TIMEOUT);
+    tokio::pin!(deadline);
     loop {
+        ready = ready || state.devices_ready();
         tokio::select! {
+            () = &mut deadline, if !ready => {
+                tracing::warn!("Remote desktop devices were not all ready in time");
+                ready = true;
+            }
             event = events.next() => match event {
                 Some(Ok(event)) => state.handle_event(event),
                 Some(Err(err)) => {
@@ -140,7 +154,7 @@ async fn run(
                 }
                 None => break,
             },
-            command = rx.recv() => match command {
+            command = rx.recv(), if ready => match command {
                 Some(command) => state.handle_command(command),
                 None => break,
             },
@@ -150,6 +164,15 @@ async fn run(
 }
 
 impl State {
+    /// Whether an emulating device exists for every requested capability.
+    fn devices_ready(&self) -> bool {
+        self.caps.iter().all(|cap| {
+            self.devices
+                .iter()
+                .any(|(device, state)| state.emulating && device.has_capability(cap))
+        })
+    }
+
     fn handle_event(&mut self, event: EiEvent) {
         match event {
             EiEvent::SeatAdded(evt) => {
